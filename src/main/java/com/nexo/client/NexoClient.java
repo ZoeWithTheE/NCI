@@ -142,7 +142,7 @@ public final class NexoClient implements ClientModInitializer {
             }
 
             if (payload.status() == STATUS_NO_PERMISSION && client.player != null) {
-                client.player.displayClientMessage(Component.literal("[Nexo] " + payload.message()), false);
+                client.player.sendSystemMessage(Component.literal("[Nexo] " + payload.message()));
             }
             // Any explicit status response from the server is terminal — stop retrying.
             return true;
