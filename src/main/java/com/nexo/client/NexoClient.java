@@ -34,7 +34,7 @@ public final class NexoClient implements ClientModInitializer {
     private static final int HELLO_MAGIC = 5132360;
     private static final int REGISTRY_MAGIC = 5132370;
     private static final int MIN_SUPPORTED_PROTOCOL = 1;
-    private static final int MAX_SUPPORTED_PROTOCOL = 2;
+    private static final int MAX_SUPPORTED_PROTOCOL = 3;
     private static final String CLIENT_IMPLEMENTATION_VERSION = FabricLoader.getInstance()
             .getModContainer("nexo_client")
             .map(c -> c.getMetadata().getVersion().getFriendlyString())
@@ -46,11 +46,18 @@ public final class NexoClient implements ClientModInitializer {
 
     private static final int HELLO_RETRY_TICKS = 20;
     private static final int MAX_HELLO_ATTEMPTS = 6;
+    // The server can only number the parts of a split list in its reply to a modern hello, so the legacy form is a last resort.
+    private static final int MODERN_HELLO_ATTEMPTS = 3;
+    // Parts without numbers: show what has arrived after this many quiet ticks...
+    private static final int CHUNK_QUIET_TICKS = 5;
+    // ...but let a part that comes later than that still join the list, up to this many ticks after the previous one.
+    private static final int CHUNK_LATE_TICKS = 100;
     private static final int MAX_DYNAMIC_GROUP_TABS = 64;
     private static final List<String> CLIENT_FEATURES = List.of(
             "hello.range.v1",
             "registry.envelope.v1",
-            "registry.groups.v1"
+            "registry.groups.v1",
+            "registry.batched.v1"
     );
 
     private static final Map<String, TabGroupData> syncedGroups = new LinkedHashMap<>();
@@ -62,11 +69,14 @@ public final class NexoClient implements ClientModInitializer {
     private static int helloAttempts;
     private static int helloRetryCountdown;
 
-    // Protocol 2 chunked delivery state
+    // Chunked delivery state (protocol 2 and up)
     private static int negotiatedProtocol = 0;
     private static String pendingServerVersion = null;
     private static volatile boolean awaitingChunks = false;
     private static int chunkFinalizeCountdown = 0;
+    private static int nextBatchIndex = 0;
+    private static int clientTicks = 0;
+    private static int lastChunkTick = 0;
     private static final Map<String, TabGroupData> chunkAccumulator = new LinkedHashMap<>();
 
     @Override
@@ -81,13 +91,7 @@ public final class NexoClient implements ClientModInitializer {
         resetTabSlots();
 
         ClientPlayNetworking.registerGlobalReceiver(RegistryPayload.ID, (payload, context) -> {
-            context.client().execute(() -> {
-                if (registryReceived) {
-                    LOGGER.warn("Ignoring duplicate registry payload from server {} — already synced", payload.serverVersion());
-                    return;
-                }
-                registryReceived = applyRegistryPayload(payload, context.client());
-            });
+            context.client().execute(() -> registryReceived = applyRegistryPayload(payload, context.client()));
         });
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
@@ -99,13 +103,13 @@ public final class NexoClient implements ClientModInitializer {
             helloRetryCountdown = 0;
             negotiatedProtocol = 0;
             pendingServerVersion = null;
-            awaitingChunks = false;
-            chunkFinalizeCountdown = 0;
-            chunkAccumulator.clear();
+            resetChunks();
             sendHello("join");
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            clientTicks++;
+
             if (!registryReceived && !awaitingChunks && helloAttempts < MAX_HELLO_ATTEMPTS && client.getConnection() != null) {
                 helloRetryCountdown--;
                 if (helloRetryCountdown <= 0) {
@@ -116,17 +120,7 @@ public final class NexoClient implements ClientModInitializer {
             if (awaitingChunks && chunkFinalizeCountdown > 0) {
                 chunkFinalizeCountdown--;
                 if (chunkFinalizeCountdown == 0) {
-                    rebuildSyncedGroups(new ArrayList<>(chunkAccumulator.values()));
-                    chunkAccumulator.clear();
-                    awaitingChunks = false;
-                    registryReceived = true;
-                    pendingGroupRefresh = true;
-                    LOGGER.info(
-                            "Registry sync complete from server {} using protocol {} ({} groups)",
-                            pendingServerVersion,
-                            negotiatedProtocol,
-                            syncedGroups.size()
-                    );
+                    finishChunks();
                 }
             }
 
@@ -138,7 +132,7 @@ public final class NexoClient implements ClientModInitializer {
     }
 
     private static void sendHello(String reason) {
-        boolean modern = helloAttempts % 2 == 0;
+        boolean modern = helloAttempts < MODERN_HELLO_ATTEMPTS;
         ClientPlayNetworking.send(new HelloPayload(
                 modern,
                 MIN_SUPPORTED_PROTOCOL,
@@ -153,6 +147,10 @@ public final class NexoClient implements ClientModInitializer {
 
     private static boolean applyRegistryPayload(RegistryPayload payload, Minecraft client) {
         boolean hadSyncedContent = !syncedGroups.isEmpty();
+        if (payload.status() != STATUS_OK || !isProtocolSupported(payload.negotiatedProtocol())) {
+            resetChunks();
+        }
+
         if (!isProtocolSupported(payload.negotiatedProtocol())) {
             clearSyncedState();
             pendingGroupRefresh = hadSyncedContent;
@@ -194,34 +192,33 @@ public final class NexoClient implements ClientModInitializer {
 
         negotiatedProtocol = payload.negotiatedProtocol();
 
+        if (payload.batchCount() > 0) {
+            // Protocol 3: every packet says which part it is. Part 0 starts a new list, also after a reload on the server.
+            if (payload.batchIndex() == 0) {
+                startChunks(payload);
+            } else if (!awaitingChunks || payload.batchIndex() != nextBatchIndex) {
+                LOGGER.warn("Ignoring unexpected registry part {} of {}", payload.batchIndex() + 1, payload.batchCount());
+                return registryReceived;
+            }
+
+            addChunk(payload);
+            nextBatchIndex++;
+            if (nextBatchIndex < payload.batchCount()) {
+                return false;
+            }
+            finishChunks();
+            return true;
+        }
+
         if (negotiatedProtocol >= 2) {
-            // Protocol 2: server sends groups spread across multiple nexo:registry packets.
-            // Accumulate all chunks; finalize 5 ticks after the last one arrives.
-            if (!awaitingChunks) {
-                chunkAccumulator.clear();
-                awaitingChunks = true;
-                pendingServerVersion = payload.serverVersion();
+            // Groups may be spread across packets that don't say so: packets close together belong together.
+            if (chunkAccumulator.isEmpty() || clientTicks - lastChunkTick > CHUNK_LATE_TICKS) {
+                startChunks(payload);
             }
-            for (TabGroupData group : payload.groups()) {
-                if (group.id() == null || group.id().isBlank()) continue;
-                if (chunkAccumulator.containsKey(group.id())) {
-                    TabGroupData existing = chunkAccumulator.get(group.id());
-                    List<ItemStack> merged = new ArrayList<>(existing.items());
-                    merged.addAll(group.items());
-                    chunkAccumulator.put(group.id(), new TabGroupData(
-                            existing.id(), existing.title(), existing.icon(), List.copyOf(merged)));
-                } else {
-                    chunkAccumulator.put(group.id(), group);
-                }
-            }
-            chunkFinalizeCountdown = 5;
-            LOGGER.info(
-                    "Received registry chunk from server {} (protocol {}, {} groups accumulated)",
-                    payload.serverVersion(),
-                    negotiatedProtocol,
-                    chunkAccumulator.size()
-            );
-            return false;
+            awaitingChunks = true;
+            addChunk(payload);
+            chunkFinalizeCountdown = CHUNK_QUIET_TICKS;
+            return registryReceived;
         }
 
         // Protocol 1: single packet contains all groups.
@@ -235,6 +232,52 @@ public final class NexoClient implements ClientModInitializer {
                 syncedGroups.size()
         );
         return true;
+    }
+
+    private static void resetChunks() {
+        awaitingChunks = false;
+        chunkFinalizeCountdown = 0;
+        nextBatchIndex = 0;
+        chunkAccumulator.clear();
+    }
+
+    private static void startChunks(RegistryPayload payload) {
+        resetChunks();
+        awaitingChunks = true;
+        pendingServerVersion = payload.serverVersion();
+    }
+
+    private static void addChunk(RegistryPayload payload) {
+        lastChunkTick = clientTicks;
+        for (TabGroupData group : payload.groups()) {
+            if (group.id() == null || group.id().isBlank()) continue;
+            // A group that is too big for one packet comes in several pieces.
+            chunkAccumulator.merge(group.id(), group, (existing, more) -> {
+                List<ItemStack> merged = new ArrayList<>(existing.items());
+                merged.addAll(more.items());
+                return new TabGroupData(existing.id(), existing.title(), existing.icon(), List.copyOf(merged));
+            });
+        }
+        LOGGER.info(
+                "Received registry chunk from server {} (protocol {}, {} groups accumulated)",
+                payload.serverVersion(),
+                negotiatedProtocol,
+                chunkAccumulator.size()
+        );
+    }
+
+    // Keeps the accumulated groups, so that a late part without a number can still be added to them.
+    private static void finishChunks() {
+        rebuildSyncedGroups(new ArrayList<>(chunkAccumulator.values()));
+        awaitingChunks = false;
+        registryReceived = true;
+        pendingGroupRefresh = true;
+        LOGGER.info(
+                "Registry sync complete from server {} using protocol {} ({} groups)",
+                pendingServerVersion,
+                negotiatedProtocol,
+                syncedGroups.size()
+        );
     }
 
     private static void rebuildSyncedGroups(List<TabGroupData> incomingGroups) {
@@ -458,6 +501,8 @@ public final class NexoClient implements ClientModInitializer {
             String message,
             String serverVersion,
             List<String> serverFeatures,
+            int batchIndex,
+            int batchCount, // 0 when the server doesn't number its packets
             List<TabGroupData> groups
     )
             implements CustomPacketPayload {
@@ -473,6 +518,8 @@ public final class NexoClient implements ClientModInitializer {
             String message;
             String serverVersion;
             List<String> serverFeatures = new ArrayList<>();
+            int batchIndex = 0;
+            int batchCount = 0;
 
             if (first == REGISTRY_MAGIC) {
                 status = buf.readVarInt();
@@ -486,6 +533,11 @@ public final class NexoClient implements ClientModInitializer {
                     if (i < 64) {
                         serverFeatures.add(feature);
                     }
+                }
+
+                if (negotiatedProtocol >= 3) {
+                    batchIndex = buf.readVarInt();
+                    batchCount = buf.readVarInt();
                 }
             } else {
                 negotiatedProtocol = first;
@@ -518,6 +570,8 @@ public final class NexoClient implements ClientModInitializer {
                     message,
                     serverVersion,
                     List.copyOf(serverFeatures),
+                    batchIndex,
+                    batchCount,
                     List.copyOf(groups)
             );
         }
@@ -531,6 +585,11 @@ public final class NexoClient implements ClientModInitializer {
             buf.writeVarInt(payload.serverFeatures.size());
             for (String feature : payload.serverFeatures) {
                 buf.writeUtf(feature, 64);
+            }
+
+            if (payload.negotiatedProtocol >= 3) {
+                buf.writeVarInt(payload.batchIndex);
+                buf.writeVarInt(payload.batchCount);
             }
 
             if (payload.status == STATUS_OK) {
